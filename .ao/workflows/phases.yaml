@@ -1,0 +1,338 @@
+phases:
+  # ─── access-review workflow phases ───────────────────────────────────────────
+
+  extract-members:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "bash scripts/extract-members.sh"]
+      cwd_mode: project_root
+      timeout_secs: 120
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  extract-permissions:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "bash scripts/extract-permissions.sh"]
+      cwd_mode: project_root
+      timeout_secs: 300
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  normalize-access:
+    mode: agent
+    agent: extractor
+    directive: |
+      Read all raw GitHub API data from data/raw/ and produce unified access maps.
+
+      INPUT FILES:
+      - data/raw/org-members.json — array of {login, role, avatar_url, ...}
+      - data/raw/outside-collaborators.json — array of {login, ...}
+      - data/raw/teams.json — array of {id, slug, name, permission, ...}
+      - data/raw/team-members/{team-slug}.json — array of {login, role, ...} (role = maintainer|member)
+      - data/raw/team-repos/{team-slug}.json — array of {name, full_name, permissions: {admin, push, pull}, ...}
+      - data/raw/repo-collaborators/{repo-name}.json — array of {login, role_name, permissions: {...}}
+
+      OUTPUT FILES TO WRITE:
+      1. data/access-maps/by-user/{login}.json for each unique user:
+         {
+           "login": string,
+           "org_role": "admin" | "member",
+           "is_outside_collaborator": boolean,
+           "teams": [{"team_slug": string, "team_role": "maintainer"|"member"}],
+           "repo_access": [{"repo": string, "permission": "admin"|"write"|"read", "source": string}]
+         }
+         Note: source = "team:{slug}", "direct", or "org-admin"
+         Note: if user has admin org_role, they implicitly have admin on all repos — include that
+
+      2. data/access-maps/by-repo/{repo-name}.json for each unique repo:
+         {
+           "repo_name": string,
+           "users": [{"login": string, "permission": "admin"|"write"|"read", "source": string}]
+         }
+
+      3. data/access-maps/summary.json:
+         {
+           "generated_at": ISO timestamp,
+           "total_users": number,
+           "total_repos": number,
+           "total_teams": number,
+           "admin_count": number,
+           "outside_collaborator_count": number,
+           "direct_access_count": number
+         }
+
+      Create the output directories if they don't exist. Handle missing input files gracefully.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  compare-policy:
+    mode: agent
+    agent: policy-comparator
+    directive: |
+      Compare current access state against the documented policy and identify all violations.
+
+      STEP 1 — Load baseline:
+      Use memory MCP to load entity "access-baseline-latest" (if it exists) for drift comparison.
+
+      STEP 2 — Read inputs:
+      - data/access-maps/by-user/*.json (all user access maps)
+      - data/access-maps/summary.json
+      - config/access-policy.yaml (the policy definition)
+
+      STEP 3 — Check each policy rule:
+      a) no_direct_admin: any user with direct admin access to any repo is a violation
+      b) no_stale_admins: any admin (org or repo) inactive > stale_access_threshold_days is a violation
+      c) outside_collab_review: outside collaborators with write or admin access not in policy are violations
+      d) team_alignment: users with direct repo access who should go through teams are violations
+      e) over_privileged: users with higher permission than policy allows
+      f) orphaned_accounts: org members with no team membership and not in any policy rule
+
+      STEP 4 — Build violation objects:
+      Each violation must have:
+      {
+        "violation_id": "VIOL-{NNN}",
+        "violation_type": "over_privileged"|"stale_access"|"orphaned_account"|"outside_collab_violation"|"direct_admin"|"policy_drift",
+        "user": string,
+        "repo": string | null,
+        "current_state": string (description of current access),
+        "expected_state": string (what policy says it should be),
+        "policy_rule": string (which rule this violates),
+        "severity_estimate": "critical"|"high"|"medium"|"low"
+      }
+
+      STEP 5 — Write outputs:
+      - data/violations/all-violations.json (full array)
+      - data/violations/by-severity/critical.json
+      - data/violations/by-severity/high.json
+      - data/violations/by-severity/medium.json
+      - data/violations/by-severity/low.json
+
+      STEP 6 — Save new baseline:
+      Save current access summary to memory MCP as "access-baseline-latest":
+      {
+        "saved_at": ISO timestamp,
+        "summary": (contents of summary.json),
+        "violation_count": number
+      }
+
+      DECISION CONTRACT:
+      emit verdict "violations-found" if any violations exist, "compliant" if zero violations.
+      Include fields: violation_count (integer), critical_count (integer), reasoning (string).
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    decision_contract:
+      required_fields: [verdict, reasoning, violation_count, critical_count]
+
+  classify-violations:
+    mode: agent
+    agent: violation-classifier
+    directive: |
+      Read data/violations/all-violations.json and classify each violation with full severity and remediation details.
+
+      For each violation object, add:
+      - "severity": "critical"|"high"|"medium"|"low"
+      - "remediation_action": "remove_access"|"downgrade_permission"|"add_to_team"|"remove_from_org"|"review_needed"
+      - "urgency": "immediate"|"next_sprint"|"scheduled"
+      - "remediation_detail": human-readable description of exactly what to do
+
+      SEVERITY RULES:
+      Critical: violation_type is direct_admin on a sensitive repo, orphaned_account with admin org_role,
+                outside collaborator with admin access
+      High: stale admin accounts, over-privileged on sensitive repos (infrastructure, secrets-manager,
+            production-config, billing-service), outside collaborator with write access not in policy
+      Medium: stale write access on non-sensitive repos, over-privileged write on non-sensitive repos,
+              policy_drift (permission changed since baseline)
+      Low: team_alignment violations (direct access where team access expected but same permission level),
+           minor policy drift
+
+      Write classified violations to:
+      - data/violations/classified-violations.json
+      - data/violations/remediation-plan.json (grouped by urgency: immediate → next_sprint → scheduled)
+
+      DECISION CONTRACT:
+      emit verdict "proceed" if classification is complete and consistent.
+      emit verdict "escalate" if you find contradictions in the violation data that require re-comparison
+      (e.g., referenced users don't exist in access maps). Include reasoning explaining why.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    decision_contract:
+      required_fields: [verdict, reasoning]
+
+  generate-reports:
+    mode: agent
+    agent: compliance-reporter
+    directive: |
+      Generate formal compliance documentation from the classified violations and access maps.
+
+      INPUTS:
+      - data/violations/classified-violations.json
+      - data/violations/remediation-plan.json
+      - data/access-maps/summary.json
+      - config/org-config.yaml (for org name, review date context)
+      - memory MCP entity "access-baseline-latest" (for trend comparison — load previous baseline)
+
+      DOCUMENTS TO GENERATE:
+
+      1. output/compliance-report.md:
+         Header: Review ID (AR-YYYY-MM-DD-NNN), org name, date, type, methodology
+         Executive Summary table: users reviewed, repos, teams, violations by severity, compliance score
+         Findings table: all violations with user, resource, type, severity, remediation action
+         Trend section: compare key metrics against previous baseline (use memory MCP)
+         Sign-off section: checkboxes for security lead, remediation assigned, evidence archived
+
+      2. output/executive-summary.md:
+         One-page format. Lead with compliance score and risk level.
+         Key metrics (numbers only — no tables). Top 3 risk areas. Recommended next actions.
+
+      3. output/access-matrix.md:
+         Full user×repo permission matrix. Rows = users, Columns = repos.
+         Cell values: A (admin), W (write), R (read), — (no access).
+         Mark policy violations in the cell (e.g., A* means admin that violates policy).
+
+      4. output/remediation-tracker.md:
+         Table of all remediation actions sorted by urgency then severity.
+         Columns: Priority, User, Resource, Action, Assigned To, Status (open/closed), Issue Link
+
+      SAVE HISTORY:
+      Write data/history/{YYYY-MM-DD}-review.json with:
+      {
+        "review_id": string,
+        "date": string,
+        "org": string,
+        "summary": (contents of summary.json),
+        "violation_count": number,
+        "by_severity": {"critical": N, "high": N, "medium": N, "low": N},
+        "compliance_score": float
+      }
+
+      Compliance score = (total_users * total_repos - violations) / (total_users * total_repos) * 100
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  triage-remediation:
+    mode: agent
+    agent: violation-classifier
+    directive: |
+      Read data/violations/classified-violations.json and decide which violations need GitHub issues.
+
+      TRIAGE RULES:
+      - Always create issues for: critical and high severity violations
+      - Conditionally create issues for: medium severity if there are >5 violations of the same type
+        (create one summary issue per violation type instead of individual issues)
+      - Skip issues for: low severity (they appear in the compliance report only)
+
+      DEDUPLICATION:
+      Read data/issue-tracker.json. For each candidate violation, check if an issue already exists
+      with matching user + repo + violation_type. Skip any that already have open issues.
+
+      OUTPUT - Decision contract:
+      emit verdict "create-issues" if there are new issues to create, with field issues_to_create[] containing:
+      [{"violation_id": string, "template_key": string, "user": string, "repo": string|null,
+        "current_permission": string, "expected_permission": string, "severity": string,
+        "details": string, "remediation": string}]
+      emit verdict "skip-issues" if all violations are already tracked or all are low severity.
+    decision_contract:
+      required_fields: [verdict, reasoning, issues_to_create]
+
+  create-remediation-issues:
+    mode: agent
+    agent: remediation-writer
+    directive: |
+      Create GitHub issues for each violation in the triage list from the previous phase.
+
+      The violations to create issues for are in data/violations/classified-violations.json
+      (filtered to critical + high severity items without existing issues in data/issue-tracker.json).
+
+      For each issue to create:
+      1. Read the appropriate template from config/issue-templates.yaml based on violation_type:
+         - over_privileged → templates.over_privileged
+         - stale_access → templates.stale_access
+         - orphaned_account → templates.orphaned_account
+         - direct_admin → use over_privileged template with appropriate context
+         - outside_collab_violation → use over_privileged template
+      2. Substitute all {{variable}} placeholders with real values from the violation data
+      3. Create the issue using gh-cli-mcp in the repo from config/org-config.yaml (issues_repo field)
+      4. Record the created issue in data/issue-tracker.json
+
+      If gh-cli-mcp fails for any issue, log the error and continue with remaining issues.
+      At the end, write a summary to output/remediation-tracker.md showing which issues were created.
+
+      data/issue-tracker.json format:
+      {
+        "issues": [
+          {
+            "issue_number": number,
+            "issue_url": string,
+            "violation_key": "user:repo:type",
+            "violation_id": string,
+            "created_at": ISO timestamp,
+            "review_id": string
+          }
+        ]
+      }
+    capabilities:
+      mutates_state: true
+      writes_files: true
+      requires_commit: true
+
+  # ─── drift-check workflow phases ─────────────────────────────────────────────
+
+  extract-current-state:
+    mode: command
+    command:
+      program: bash
+      args: ["-c", "bash scripts/extract-drift.sh"]
+      cwd_mode: project_root
+      timeout_secs: 120
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  detect-drift:
+    mode: agent
+    agent: policy-comparator
+    directive: |
+      Perform a lightweight drift check: compare current org state against the saved baseline in memory MCP.
+
+      This is a quick mid-cycle check — focus only on NEW changes since the last full review.
+
+      STEP 1 — Load baseline from memory MCP entity "access-baseline-latest".
+      If no baseline exists, write output/drift-report.md noting that no baseline is available
+      and a full access-review run is needed first. Emit verdict "stable".
+
+      STEP 2 — Read current state:
+      - data/raw/org-members.json
+      - data/raw/outside-collaborators.json
+      - data/raw/teams.json
+      - data/raw/team-members/{slug}.json (available ones)
+
+      STEP 3 — Compare against baseline:
+      - New members added since last review
+      - Members removed since last review
+      - Team membership changes
+      - New outside collaborators added
+
+      STEP 4 — Write output/drift-report.md:
+      Header with current date and baseline date.
+      Summary: total changes detected.
+      Table of changes: user, change_type (added/removed/team_change), details.
+      Recommendation: "Full review needed" if >5 changes detected, "On schedule" otherwise.
+
+      DECISION CONTRACT:
+      emit verdict "drift-detected" if any changes found, changes_count > 0.
+      emit verdict "stable" if no changes detected.
+      Include reasoning and changes_count.
+    capabilities:
+      mutates_state: false
+      writes_files: true
+    decision_contract:
+      required_fields: [verdict, reasoning, changes_count]

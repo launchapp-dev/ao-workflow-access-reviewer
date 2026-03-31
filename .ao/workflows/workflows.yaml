@@ -1,0 +1,45 @@
+default_workflow_ref: access-review
+
+workflows:
+  - id: access-review
+    name: "Full Access Review"
+    description: "Complete identity access review: extract GitHub org permissions, compare against policy, classify violations, generate compliance reports, create remediation issues"
+    phases:
+      - extract-members
+      - extract-permissions
+      - normalize-access
+      - compare-policy:
+          on_verdict:
+            compliant:
+              target: generate-reports
+            violations-found:
+              target: classify-violations
+      - classify-violations:
+          on_verdict:
+            escalate:
+              target: compare-policy
+            proceed:
+              target: generate-reports
+          max_rework_attempts: 2
+      - generate-reports
+      - triage-remediation:
+          on_verdict:
+            skip-issues:
+              target: null
+            create-issues:
+              target: create-remediation-issues
+      - create-remediation-issues
+    post_success:
+      merge:
+        strategy: squash
+        target_branch: main
+        create_pr: true
+        auto_merge: true
+        cleanup_worktree: true
+
+  - id: drift-check
+    name: "Mid-Cycle Drift Check"
+    description: "Lightweight drift detection between full reviews — extracts current org state and compares against last saved baseline"
+    phases:
+      - extract-current-state
+      - detect-drift

@@ -1,0 +1,22 @@
+org: launchapp-dev
+issues_repo: launchapp-dev/ao-example-access-reviewer
+
+scan_options:
+  stale_access_threshold_days: 90
+  max_repos: 200
+  rate_limit_delay_ms: 500
+
+sensitive_repos:
+  - infrastructure
+  - secrets-manager
+  - production-config
+  - billing-service
+  - security-tools
+
+exclude_repos:
+  - "*.github.io"
+  - "archive-*"
+
+review_settings:
+  review_id_prefix: AR
+  history_retention_days: 365

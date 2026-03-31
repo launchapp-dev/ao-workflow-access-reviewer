@@ -1,0 +1,83 @@
+# Access policy — defines who SHOULD have access to what.
+# The pipeline compares actual GitHub state against these rules and flags deviations.
+
+org_admins:
+  allowed:
+    - cto-user
+    - platform-lead
+    - security-lead
+  max_count: 5
+
+teams:
+  engineering:
+    repos:
+      - pattern: "ao-*"
+        permission: write
+      - pattern: "docs-*"
+        permission: read
+      - pattern: "internal-tools"
+        permission: write
+    members_source: "auto"  # managed externally, just validate membership
+
+  security:
+    repos:
+      - pattern: "*"
+        permission: read
+      - pattern: "security-*"
+        permission: admin
+      - pattern: "infrastructure"
+        permission: admin
+    max_members: 10
+
+  platform:
+    repos:
+      - pattern: "infrastructure"
+        permission: admin
+      - pattern: "production-config"
+        permission: admin
+      - pattern: "billing-service"
+        permission: write
+      - pattern: "ao-*"
+        permission: write
+    max_members: 8
+
+  contractors:
+    repos:
+      - pattern: "project-alpha-*"
+        permission: write
+    require_outside_collaborator: true
+    max_stale_days: 30  # stricter for contractors — reviewed more frequently
+
+outside_collaborators:
+  allowed:
+    # List all approved outside collaborators here
+    # - login: contractor-bob
+    #   repos: [project-alpha-api, project-alpha-frontend]
+    #   max_permission: write
+    []
+
+rules:
+  - name: no_direct_admin
+    description: "No direct admin access — must go through teams"
+    check: "no user has direct admin on any repo except org admins"
+    severity: critical
+
+  - name: no_stale_admins
+    description: "Admin accounts must be active"
+    check: "all admins active within 90 days"
+    severity: high
+
+  - name: outside_collab_review
+    description: "Outside collaborators must be explicitly listed in policy"
+    check: "all outside collaborators listed in outside_collaborators.allowed"
+    severity: high
+
+  - name: team_alignment
+    description: "All repo access should go through teams, not direct collaborator grants"
+    check: "direct repo collaborators should be in a team covering the same repo"
+    severity: medium
+
+  - name: no_orphaned_accounts
+    description: "All org members must belong to at least one team or be listed as org_admin"
+    check: "no member has zero team memberships and is not in org_admins.allowed"
+    severity: high

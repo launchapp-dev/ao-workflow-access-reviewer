@@ -1,0 +1,10 @@
+schedules:
+  - id: weekly-access-review
+    cron: "0 9 * * 1"
+    workflow_ref: access-review
+    enabled: true
+
+  - id: monthly-compliance-report
+    cron: "0 9 1 * *"
+    workflow_ref: access-review
+    enabled: true
